@@ -1,0 +1,9 @@
+node_modules/
+.peer-data/
+.env
+*.db
+*.db-shm
+*.db-wal
+*.key
+*.pem
+test-results/

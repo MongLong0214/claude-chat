@@ -1,0 +1,43 @@
+name: project-ci
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [dev, main]
+permissions:
+  contents: read
+concurrency:
+  group: project-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_name != 'main' }}
+jobs:
+  test:
+    name: test (node ${{ matrix.runtime }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: ["24"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.runtime }}
+      - name: install
+        run: npm ci --ignore-scripts
+      - name: test
+        run: npm test
+      - name: verify the CLI entry point
+        run: node --check src/cli.mjs
+  project-ci-gate:
+    name: project-ci
+    needs: [test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: require the full test matrix to succeed
+        env:
+          MATRIX_RESULT: ${{ needs.test.result }}
+        run: test "$MATRIX_RESULT" = success

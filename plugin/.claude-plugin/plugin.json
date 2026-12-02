@@ -1,0 +1,5 @@
+{
+  "name": "peer-poc",
+  "version": "0.1.0",
+  "description": "Recipient-bound rooms between explicitly selected Claude Code conversations. Requires the local peer-poc CLI."
+}
