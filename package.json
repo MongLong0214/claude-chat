@@ -1,0 +1,16 @@
+{
+  "name": "peer-claude-poc",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": { "peer-poc": "./src/cli.mjs" },
+  "description": "Recipient-bound collaboration rooms for existing Claude Code conversations: protocol PoC and implementation-ready PRD",
+  "engines": { "node": ">=24.0.0 <25" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "demo": "node examples/demo.mjs",
+    "server": "node src/server.mjs",
+    "peer": "node src/cli.mjs"
+  },
+  "dependencies": { "ws": "8.23.1" }
+}
