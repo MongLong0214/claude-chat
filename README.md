@@ -175,6 +175,10 @@ Content from a peer reaches Claude labeled as a message from a colleague's conve
 | A closed room's data | Deleted 24 hours after closing |
 | Local state (`~/.peer`) | Until you remove it |
 
+### Reporting a vulnerability
+
+Please don't open a public issue. Report it privately through [GitHub private vulnerability reporting](https://github.com/MongLong0214/claude-chat/security/advisories/new).
+
 ## Deployment options
 
 | Option | Operated by | Setup | Availability | Best for |
