@@ -1,6 +1,6 @@
 {
   "name": "peer",
-  "version": "0.3.0",
-  "description": "Let two existing Claude Code conversations message each other through a Peer relay. Requires the peer CLI.",
+  "version": "0.4.0",
+  "description": "Let existing Claude Code conversations message each other, end-to-end encrypted. Type /peer to start.",
   "license": "MIT"
 }

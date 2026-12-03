@@ -1,6 +1,6 @@
 {
   "name": "peer",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Peer relay server and Claude Code plugin: existing Claude Code conversations talking to each other",
@@ -10,13 +10,16 @@
   "scripts": {
     "start": "node src/server.mjs",
     "build": "node scripts/build-relay.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test --test-timeout=60000 test/*.test.mjs",
+    "test:worker": "node --test --test-timeout=180000 test/worker.e2e.mjs",
+    "deploy": "wrangler deploy"
   },
   "dependencies": {
     "ws": "8.23.1"
   },
   "license": "MIT",
   "devDependencies": {
-    "esbuild": "^0.25.12"
+    "esbuild": "^0.25.12",
+    "wrangler": "^4.170.0"
   }
 }

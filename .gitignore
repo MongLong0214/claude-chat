@@ -1,6 +1,7 @@
 node_modules/
 .peer-data/
 .env
+.wrangler/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal

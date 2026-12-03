@@ -7,7 +7,7 @@
     {
       "name": "peer",
       "source": "./plugin",
-      "description": "Let two existing Claude Code conversations message each other through a Peer relay."
+      "description": "Let existing Claude Code conversations message each other, end-to-end encrypted. Type /peer to start."
     }
   ]
 }

@@ -192,10 +192,21 @@ test('Mod does not ACK dropped input and pauses after the auto-turn limit', asyn
   assert.equal(h.submissions.length, 20);
 });
 
-test('/peer with no relay hosts a room, copies the invite, and briefs the model; /peer off stops it all', async () => {
-  const h = modHarness({ rooms: [], relay: null });
+test('/peer creates a room on the relay, copies the invite, and briefs the model', async () => {
+  const h = modHarness({ rooms: [] });
   await h.fire('session.start', { isInteractive: true }); await tick();
   const on = await h.fire('command.run', { command: 'peer', args: '', origin: { kind: 'composer' } });
+  assert.equal(h.spawned.includes('host'), false);
+  assert.equal(h.calls.find(c => c.op === 'create').args.hosted, undefined);
+  assert.match(on.text, /Peer is on/);
+  assert.match(on.context[0], /mcp__peer__send/);
+  assert.deepEqual(h.copied, ['https://host.example/i/' + 'a'.repeat(43)]);
+});
+
+test('/peer host runs the relay here; /peer off stops it all', async () => {
+  const h = modHarness({ rooms: [] });
+  await h.fire('session.start', { isInteractive: true }); await tick();
+  const on = await h.fire('command.run', { command: 'peer', args: 'host', origin: { kind: 'composer' } });
   assert.ok(h.spawned.includes('host'));
   const create = h.calls.find(c => c.op === 'create');
   assert.deepEqual([create.args.server, create.args.hosted, create.args.name], ['https://host.example', true, 'fe']);
@@ -213,18 +224,13 @@ test('/peer with no relay hosts a room, copies the invite, and briefs the model;
   assert.equal(h.statuses.at(-1), undefined);
 });
 
-test('/peer <link> joins without hosting; a configured relay means no hosting either', async () => {
+test('/peer <link> joins without hosting', async () => {
   const h = modHarness({ rooms: [] });
   await h.fire('session.start', { isInteractive: true }); await tick();
   const joined = await h.fire('command.run', { command: 'peer', args: 'https://host.example/i/' + 'b'.repeat(43), origin: { kind: 'composer' } });
   assert.match(joined.text, /Joined room r7 as fe/);
   assert.equal(h.spawned.includes('host'), false);
 
-  const relayed = modHarness({ rooms: [] });
-  await relayed.fire('session.start', { isInteractive: true }); await tick();
-  await relayed.fire('command.run', { command: 'peer', args: '', origin: { kind: 'composer' } });
-  assert.equal(relayed.spawned.includes('host'), false);
-  assert.equal(relayed.calls.find(c => c.op === 'create').args.hosted, undefined);
 });
 
 test('hosting needs a tunnel and says how to get one', () => {
@@ -245,10 +251,10 @@ test('sweep closes idle rooms and purges closed rooms after a day', () => {
   const guest = store.join(store.createInvite(store.member(owner.secret)).token, 'BE');
   store.send(store.member(owner.secret), { clientMessageId: 'a', body: 'x' });
   clock += 8 * 24 * 3600 * 1000;
-  assert.deepEqual(store.sweep(), { closedIdle: 1, purged: 0 });
+  assert.deepEqual([store.sweep().closedIdle, store.sweep().purged], [1, 0]);
   assert.throws(() => store.member(guest.secret), { code: 'ROOM_CLOSED' });
   clock += 25 * 3600 * 1000;
-  assert.deepEqual(store.sweep(), { closedIdle: 0, purged: 1 });
+  assert.equal(store.sweep().purged, 1);
   assert.throws(() => store.member(guest.secret), { code: 'UNAUTHORIZED' });
 });
 

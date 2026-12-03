@@ -2,7 +2,7 @@
 // Peer client used by the plugin. Zero dependencies (Node.js >= 22 global fetch/WebSocket)
 // so it runs straight from the installed plugin directory.
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { promises as fs, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -11,6 +11,35 @@ import { pathToFileURL } from 'node:url';
 export class PeerError extends Error {
   constructor(code, message) { super(message); this.code = code; }
 }
+
+/** The public relay used when nobody configured another one. It only ever sees ciphertext. */
+export const DEFAULT_RELAY = 'https://peer-relay.weplay0628.workers.dev';
+export const MAX_BODY_BYTES = 8192;
+
+// End-to-end encryption. The room key lives only in clients and in the invite link's #fragment,
+// which browsers and HTTP clients never send to a server. AAD binds each ciphertext to its room
+// and sender, so the relay cannot move a message between rooms or relabel who sent it.
+const SEALED = /^p1\.[A-Za-z0-9_-]+$/;
+export function seal(key, plaintext, aad) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', Buffer.from(key, 'base64url'), iv);
+  cipher.setAAD(Buffer.from(aad));
+  const body = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final(), cipher.getAuthTag()]);
+  return 'p1.' + Buffer.concat([iv, body]).toString('base64url');
+}
+export function open(key, sealed, aad) {
+  try {
+    if (!SEALED.test(sealed)) throw new Error('format');
+    const data = Buffer.from(sealed.slice(3), 'base64url');
+    const decipher = createDecipheriv('aes-256-gcm', Buffer.from(key, 'base64url'), data.subarray(0, 12));
+    decipher.setAAD(Buffer.from(aad));
+    decipher.setAuthTag(data.subarray(data.length - 16));
+    return Buffer.concat([decipher.update(data.subarray(12, data.length - 16)), decipher.final()]).toString('utf8');
+  } catch { throw new PeerError('UNDECRYPTABLE', 'A message could not be decrypted with this room key.'); }
+}
+const nameAad = (roomId) => `peer/name/${roomId}`;
+const bodyAad = (roomId, memberId) => `peer/body/${roomId}/${memberId}`;
+const openName = (member, sealed) => { try { return open(member.key, sealed, nameAad(member.roomId)); } catch { return '?'; } };
 
 export const peerHome = () => path.resolve(process.env.PEER_HOME || path.join(homedir(), '.peer'));
 const configFile = () => path.join(peerHome(), 'config.json');
@@ -42,9 +71,11 @@ export function normalizeServer(value) {
 export function parseInvite(inviteUrl) {
   let url;
   try { url = new URL(inviteUrl); } catch { throw new PeerError('INVALID_INVITE', 'Paste the complete invitation URL.'); }
-  const match = /^\/i\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
+  const match = /^\/i\/([A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{43})$/.exec(url.pathname);
   if (!match) throw new PeerError('INVALID_INVITE', 'This is not a Peer invitation URL.');
-  return { server: normalizeServer(url.origin), token: match[1] };
+  const key = url.hash.slice(1);
+  if (!/^[A-Za-z0-9_-]{43}$/.test(key)) throw new PeerError('INVALID_INVITE', 'The invitation is missing its key (the part after #). Paste the whole link.');
+  return { server: normalizeServer(url.origin), token: match[1], key };
 }
 
 export async function api(server, route, args = {}, secret) {
@@ -58,6 +89,9 @@ export async function api(server, route, args = {}, secret) {
   if (!response.ok) throw new PeerError(value.error?.code ?? 'RELAY_ERROR', value.error?.message ?? `Relay returned ${response.status}.`);
   return value;
 }
+
+/** Room IDs are chosen by the creator so the sealed name can be bound to the room it belongs to. */
+const reserveRoomId = async () => randomBytes(12).toString('base64url');
 
 /** Memberships of one Claude conversation. Never shared with another conversation. */
 export const loadMemberships = async (conversationId) => (await readJson(conversationFile(conversationId), { memberships: [] })).memberships;
@@ -78,21 +112,31 @@ function pick(memberships, roomId) {
 export async function call(conversationId, op, args = {}) {
   if (typeof conversationId !== 'string' || !conversationId) throw new PeerError('NO_CONVERSATION', 'A conversation ID is required.');
   const memberships = await loadMemberships(conversationId);
-  const remember = async (server, joined, hosted = false) => {
-    memberships.push({ server, roomId: joined.roomId, memberId: joined.memberId, secret: joined.secret, name: joined.name, owner: joined.owner, hosted });
+  const remember = async (server, joined, { key, name, hosted = false }) => {
+    memberships.push({ server, roomId: joined.roomId, memberId: joined.memberId, secret: joined.secret, key, name, owner: joined.owner, hosted });
     await saveMemberships(conversationId, memberships);
-    return { roomId: joined.roomId, name: joined.name, owner: joined.owner };
+    return { roomId: joined.roomId, name, owner: joined.owner };
   };
   if (op === 'status') {
-    const relay = process.env.PEER_SERVER || (await readConfig()).server || null;
+    const relay = process.env.PEER_SERVER || (await readConfig()).server || DEFAULT_RELAY;
     return { relay, rooms: memberships.map(({ roomId, name, owner, server, hosted }) => ({ roomId, name, owner, server, hosted: Boolean(hosted) })) };
   }
   if (op === 'create') {
     const config = await readConfig();
-    const server = normalizeServer(args.server || process.env.PEER_SERVER || config.server || '');
-    const room = await api(server, '/v1/rooms', { name: args.name || 'owner', maxMembers: args.maxMembers ?? 2 });
+    const server = normalizeServer(args.server || process.env.PEER_SERVER || config.server || DEFAULT_RELAY);
+    const roomId = await reserveRoomId();
+    const key = randomBytes(32).toString('base64url');
+    const name = args.name || 'owner';
+    const room = await api(server, '/v1/rooms', { roomId, name: seal(key, name, nameAad(roomId)), maxMembers: args.maxMembers ?? 2 });
+    if (room.roomId !== roomId) throw new PeerError('RELAY_ERROR', 'The relay assigned an unexpected room.');
     if (args.server && !args.hosted && config.server !== server) await writeConfig({ ...config, server });
-    return { ...(await remember(server, room, Boolean(args.hosted))), maxMembers: room.maxMembers };
+    return { ...(await remember(server, room, { key, name, hosted: Boolean(args.hosted) })), maxMembers: room.maxMembers };
+  }
+  if (op === 'join') {
+    const { server, token, key } = parseInvite(args.inviteUrl);
+    const name = args.name || 'guest';
+    const roomId = token.split('.')[0];
+    return remember(server, await api(server, '/v1/join', { token, name: seal(key, name, nameAad(roomId)) }), { key, name });
   }
   if (op === 'relay') {
     const config = await readConfig();
@@ -118,9 +162,19 @@ export async function call(conversationId, op, args = {}) {
   const member = op === 'ack' ? memberships.find(m => m.memberId === args.memberId) : pick(memberships, args.roomId);
   if (!member) throw new PeerError('NOT_MEMBER', 'Unknown membership.');
   const request = (route, body) => api(member.server, route, body, member.secret);
-  if (op === 'invite') return request('/v1/invite');
-  if (op === 'members') return request('/v1/members');
-  if (op === 'send') return request('/v1/send', { clientMessageId: args.clientMessageId || randomUUID(), body: args.body, replyTo: args.replyTo ?? null });
+  if (op === 'invite') {
+    const invite = await request('/v1/invite');
+    return { inviteUrl: `${invite.inviteUrl}#${member.key}`, expiresAt: invite.expiresAt };
+  }
+  if (op === 'members') {
+    const result = await request('/v1/members');
+    return { ...result, members: result.members.map(m => ({ ...m, name: openName(member, m.name) })) };
+  }
+  if (op === 'send') {
+    if (typeof args.body !== 'string' || !args.body || Buffer.byteLength(args.body) > MAX_BODY_BYTES) throw new PeerError('BODY_TOO_LARGE', `body must be 1..${MAX_BODY_BYTES} UTF-8 bytes.`);
+    const body = seal(member.key, args.body, bodyAad(member.roomId, member.memberId));
+    return request('/v1/send', { clientMessageId: args.clientMessageId || randomUUID(), body, replyTo: args.replyTo ?? null });
+  }
   if (op === 'ack') return request('/v1/ack', { messageId: args.messageId });
   if (op === 'leave') {
     const result = await request('/v1/leave').catch(error => {
@@ -133,34 +187,56 @@ export async function call(conversationId, op, args = {}) {
   throw new PeerError('UNKNOWN_OPERATION', `Unknown operation ${op}.`);
 }
 
-const HEARTBEAT_TIMEOUT_MS = 75_000; // The relay sends a heartbeat every 30 s.
+const PING_MS = 30_000;
+const SILENCE_TIMEOUT_MS = 75_000; // No pong or event for this long means the connection is dead.
+
+/** Decrypts a pushed message; one that does not open with the room key is dropped and acknowledged. */
+async function deliver(member, event, writeLine, conversationId) {
+  const { message } = event;
+  let body, from;
+  try {
+    body = open(member.key, message.body, bodyAad(member.roomId, message.from.memberId));
+    from = openName(member, message.from.name);
+  } catch {
+    await api(member.server, '/v1/ack', { messageId: message.id }, member.secret).catch(() => {});
+    return;
+  }
+  writeLine({ ...event, conversationId, message: { ...message, body, from: { ...message.from, name: from } } });
+}
 
 /** Streams pushed messages for every room of this conversation as JSON lines until aborted. */
 export async function listen(conversationId, writeLine, { signal } = {}) {
   const memberships = await loadMemberships(conversationId);
-  const byServer = Map.groupBy(memberships, m => m.server);
-  await Promise.all([...byServer].map(async ([server, members]) => {
+  await Promise.all(memberships.map(async (member) => {
     let attempt = 0;
     while (!signal?.aborted) {
-      await new Promise(resolve => {
-        const url = new URL('/v1/listen', server); url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+      const closed = await new Promise(resolve => {
+        const url = new URL(`/v1/listen?room=${member.roomId}`, member.server); url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
         const ws = new WebSocket(url);
-        let watchdog;
+        let watchdog, pinger;
         const stop = () => ws.close();
-        const alive = () => { clearTimeout(watchdog); watchdog = setTimeout(stop, HEARTBEAT_TIMEOUT_MS); };
+        const alive = () => { clearTimeout(watchdog); watchdog = setTimeout(stop, SILENCE_TIMEOUT_MS); };
         signal?.addEventListener('abort', stop, { once: true });
         alive();
-        ws.addEventListener('open', () => ws.send(JSON.stringify({ secrets: members.map(m => m.secret) })));
+        ws.addEventListener('open', () => {
+          ws.send(JSON.stringify({ secrets: [member.secret] }));
+          pinger = setInterval(() => { if (ws.readyState === WebSocket.OPEN) ws.send('{"type":"ping"}'); }, PING_MS);
+        });
         ws.addEventListener('message', ({ data }) => {
           alive();
           const event = JSON.parse(String(data));
           if (event.type === 'ready') attempt = 0;
-          if (event.type === 'message' || event.type === 'revoked') writeLine({ ...event, conversationId });
+          if (event.type === 'message') void deliver(member, event, writeLine, conversationId);
+          if (event.type === 'revoked') writeLine({ ...event, conversationId });
         });
-        ws.addEventListener('close', () => { clearTimeout(watchdog); signal?.removeEventListener('abort', stop); resolve(); });
+        ws.addEventListener('close', ({ code }) => {
+          clearTimeout(watchdog); clearInterval(pinger); signal?.removeEventListener('abort', stop);
+          if (code === 4003) writeLine({ type: 'revoked', roomId: member.roomId, memberId: member.memberId, conversationId });
+          resolve(code);
+        });
         ws.addEventListener('error', () => {});
       });
-      if (signal?.aborted) return;
+      if (signal?.aborted || closed === 4003) return; // The room is gone or we left it: stop reconnecting.
       await new Promise(resolve => setTimeout(resolve, Math.min(30_000, 500 * 2 ** attempt++) * (0.5 + Math.random() / 2)));
     }
   }));

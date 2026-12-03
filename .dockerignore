@@ -3,4 +3,6 @@ node_modules
 .peer-data
 plugin
 test
+worker
+wrangler.jsonc
 *.md

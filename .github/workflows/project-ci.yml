@@ -31,6 +31,8 @@ jobs:
         run: npm run build && git diff --exit-code plugin/bin/relay.mjs
       - name: test
         run: npm test
+      - name: Cloudflare relay (wrangler dev)
+        run: npm run test:worker
       - name: verify entry points
         run: node --check src/server.mjs && node --check plugin/bin/peer.mjs
   project-ci-gate:

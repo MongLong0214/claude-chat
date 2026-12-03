@@ -41,7 +41,7 @@ export function createServer({ dbPath = ':memory:', host = '127.0.0.1', port = 0
   const pushPending = (memberId) => { for (const message of store.pending(memberId)) push(memberId, { type: 'message', memberId, message }); };
 
   const routes = {
-    '/v1/rooms': (_, args) => store.createRoom({ name: args.name, maxMembers: args.maxMembers ?? 2 }),
+    '/v1/rooms': (_, args) => store.createRoom({ roomId: args.roomId, name: args.name, maxMembers: args.maxMembers ?? 2 }),
     '/v1/join': (_, args) => store.join(args.token, args.name),
     '/v1/invite': (member) => {
       const { token, expiresAt } = store.createInvite(member);
@@ -115,6 +115,7 @@ export function createServer({ dbPath = ':memory:', host = '127.0.0.1', port = 0
     const timer = setTimeout(() => ws.close(4003, 'Authentication timeout'), 10_000);
     ws.on('error', () => {});
     ws.on('close', () => { clearTimeout(timer); for (const id of subscribed) { listeners.get(id)?.delete(ws); if (!listeners.get(id)?.size) listeners.delete(id); } });
+    ws.on('message', (raw) => { if (String(raw) === '{"type":"ping"}' && ws.readyState === WebSocket.OPEN) ws.send('{"type":"pong"}'); });
     ws.once('message', (raw) => {
       clearTimeout(timer);
       let secrets;
@@ -150,7 +151,7 @@ export function createServer({ dbPath = ':memory:', host = '127.0.0.1', port = 0
           }
           limiter.prune();
         }, HEARTBEAT_MS),
-        setInterval(() => { try { log({ level: 'info', sweep: store.sweep() }); } catch (error) { log({ level: 'error', error: String(error) }); } }, SWEEP_MS),
+        setInterval(() => { try { const { closedIdle, purged } = store.sweep(); log({ level: 'info', sweep: { closedIdle, purged } }); } catch (error) { log({ level: 'error', error: String(error) }); } }, SWEEP_MS),
       ];
       for (const timer of timers) timer.unref();
       return { origin, port: address.port };

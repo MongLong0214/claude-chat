@@ -7,7 +7,7 @@ const AUTO_TURN_LIMIT = 20; // Consecutive peer-started turns before waiting for
 const object = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const roomId = { type: 'string', description: 'Only needed when this conversation is in several rooms.' };
 const TOOLS = [
-  { name: 'create_room', description: 'Create a Peer room for this conversation and return an invite link for a teammate\'s Claude conversation. With no relay configured, this machine hosts the room (the user can also just type /peer).',
+  { name: 'create_room', description: 'Create a Peer room for this conversation and return an invite link for a teammate\'s Claude conversation (the user can also just type /peer). Messages are end-to-end encrypted.',
     inputSchema: object({ name: { type: 'string', description: 'Short label for this side, e.g. FE.' }, maxMembers: { type: 'integer', minimum: 2, maximum: 8 },
       server: { type: 'string', description: 'Shared relay URL, only if your user gave one.' } }) },
   { name: 'invite', description: 'Create another single-use, 15-minute invitation URL for the room. Show it to your user so they can send it to their teammate.',
@@ -190,11 +190,10 @@ async function defaultName($) {
   return cwd.split(/[\\/]/).filter(Boolean).at(-1)?.slice(0, 64) || 'peer';
 }
 
-/** Creates a room on the configured relay, or hosts one here when none is configured. */
-async function createRoom($, state, args) {
-  const { relay } = await peer($, state, 'status');
+/** Creates a room on the configured relay (the public one by default), or on this machine with { host: true }. */
+async function createRoom($, state, args, { host = false } = {}) {
   const name = args.name || await defaultName($);
-  if (args.server || relay) return peer($, state, 'create', { ...args, name });
+  if (!host) return peer($, state, 'create', { ...args, name });
   const url = await startHost($, state);
   return peer($, state, 'create', { ...args, name, server: url, hosted: true });
 }
@@ -234,11 +233,12 @@ async function copyInvite($, inviteUrl) {
 }
 
 const USAGE = [
-  '/peer                start: host a room here and copy an invite link',
+  '/peer                start: create a room and copy an invite link',
+  '/peer host           same, but run the relay on this machine (needs ngrok or cloudflared)',
   '/peer <invite-url>   join a teammate\'s room',
   '/peer invite         copy a new invite link',
   '/peer off            leave (or close, if you host) and stop hosting',
-  '/peer relay <url>    use a shared relay instead of hosting (/peer relay off to undo)',
+  '/peer relay <url>    use your own relay (/peer relay default to go back)',
 ].join('\n');
 
 /** The one-command switch: /peer on, /peer <link>, /peer off. */
@@ -247,8 +247,9 @@ async function runCommand($, state, input) {
   await bind($, state);
   if (verb === 'help') return { text: USAGE };
   if (verb === 'relay') {
-    const relay = await peer($, state, 'relay', { server: value === 'off' ? null : value });
-    return { text: relay.relay ? `Peer: new rooms will use ${relay.relay}.` : 'Peer: new rooms will be hosted on this machine.' };
+    if (!value) return { text: `Peer relay: ${(await peer($, state, 'status')).relay}` };
+    const relay = await peer($, state, 'relay', { server: value === 'default' ? null : value });
+    return { text: `Peer: new rooms will use ${relay.relay ?? 'the default public relay'}.` };
   }
   if (verb === 'off') {
     const { rooms } = await peer($, state, 'status');
@@ -269,7 +270,7 @@ async function runCommand($, state, input) {
     return { text: `Invite link${await copyInvite($, inviteUrl)}: ${inviteUrl}\nSingle use, valid 15 minutes.` };
   }
   const rooms = await reconnect($, state);
-  if (verb === 'status' || rooms.length) {
+  if (verb === 'status' || (rooms.length && verb !== 'host')) {
     if (!rooms.length) return { text: 'Peer is off. Type /peer to start.' };
     const lines = [];
     for (const room of rooms) {
@@ -278,7 +279,8 @@ async function runCommand($, state, input) {
     }
     return { text: `Peer is on${state.host ? ', hosted on this machine' : ''}.\n${lines.join('\n')}\n/peer invite for another link · /peer off to stop` };
   }
-  const room = await createRoom($, state, {});
+  if (verb && verb !== 'host') return { text: USAGE };
+  const room = await createRoom($, state, {}, { host: verb === 'host' });
   await startListener($, state);
   const { inviteUrl } = await peer($, state, 'invite', { roomId: room.roomId });
   await reconnect($, state);
@@ -297,7 +299,7 @@ export function register(on) {
       await $.tool.register({ ...TOOLS[3], isDeferred: false });
       await $.tool.register({ ...TOOLS[4], isDeferred: false });
       await $.tool.register({ ...TOOLS[5], isDeferred: false });
-      await $.command.register({ name: 'peer', description: 'Peer on/off: host a room and copy an invite, join with a link, or turn off', argumentHint: '[invite-url | invite | off | help]' });
+      await $.command.register({ name: 'peer', description: 'Peer on/off: create a room and copy an invite, join with a link, or turn off', argumentHint: '[invite-url | invite | off | relay <url> | host | help]' });
       void reconnect($, state).catch(() => {}); // A resumed conversation comes back online.
     }
     return next(e);
