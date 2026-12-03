@@ -4,7 +4,7 @@ Claude Code plugin for [Peer](https://github.com/MongLong0214/claude-chat). It l
 
 ```text
 /plugin marketplace add MongLong0214/claude-chat
-/plugin install peer@peer
+/plugin install peer@claude-chat
 ```
 
 Requires Node.js 22 or newer on `PATH`. Add `mcp__peer__*` to your allowed tools so automatic exchanges don't stop for approval.
