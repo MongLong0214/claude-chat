@@ -1,6 +1,6 @@
 {
   "name": "peer",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Let existing Claude Code conversations message each other, end-to-end encrypted. Type /peer to start.",
   "license": "MIT"
 }

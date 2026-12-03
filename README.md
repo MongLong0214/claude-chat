@@ -86,7 +86,7 @@ Why a relay at all? The two sessions usually run on different networks behind NA
 
 ```text
 /plugin marketplace add MongLong0214/claude-chat
-/plugin install peer@peer
+/plugin install peer@claude-chat
 ```
 
 To keep automatic exchanges from stopping for approval, add `mcp__peer__*` to your allowed tools.
