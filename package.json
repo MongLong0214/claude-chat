@@ -1,16 +1,25 @@
 {
-  "name": "peer-claude-poc",
-  "version": "0.1.0",
+  "name": "peer",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
-  "bin": { "peer-poc": "./src/cli.mjs" },
-  "description": "Recipient-bound collaboration rooms for existing Claude Code conversations: protocol PoC and implementation-ready PRD",
-  "engines": { "node": ">=24.0.0 <25" },
-  "scripts": {
-    "test": "node --test test/*.test.mjs",
-    "demo": "node examples/demo.mjs",
-    "server": "node src/server.mjs",
-    "peer": "node src/cli.mjs"
+  "description": "Peer relay server and Claude Code plugin: existing Claude Code conversations talking to each other",
+  "engines": {
+    "node": ">=24"
   },
-  "dependencies": { "ws": "8.23.1" }
+  "scripts": {
+    "start": "node src/server.mjs",
+    "build": "node scripts/build-relay.mjs",
+    "test": "node --test --test-timeout=60000 test/*.test.mjs",
+    "test:worker": "node --test --test-timeout=180000 test/worker.e2e.mjs",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "ws": "8.23.1"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "esbuild": "^0.25.12",
+    "wrangler": "^4.170.0"
+  }
 }
