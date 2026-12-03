@@ -1,4 +1,6 @@
 {
-  "description": "Peer conversation tools and an official Mods input adapter",
-  "modules": ["./register.js"]
+  "description": "Peer tools and incoming-message adapter",
+  "modules": [
+    "./register.js"
+  ]
 }

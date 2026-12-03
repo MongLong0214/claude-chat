@@ -1,0 +1,13 @@
+{
+  "name": "peer",
+  "owner": {
+    "name": "MongLong0214"
+  },
+  "plugins": [
+    {
+      "name": "peer",
+      "source": "./plugin",
+      "description": "Let two existing Claude Code conversations message each other through a Peer relay."
+    }
+  ]
+}

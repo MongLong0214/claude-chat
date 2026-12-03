@@ -29,8 +29,8 @@ jobs:
         run: npm ci --ignore-scripts
       - name: test
         run: npm test
-      - name: verify the CLI entry point
-        run: node --check src/cli.mjs
+      - name: verify entry points
+        run: node --check src/server.mjs && node --check plugin/bin/peer.mjs
   project-ci-gate:
     name: project-ci
     needs: [test]
