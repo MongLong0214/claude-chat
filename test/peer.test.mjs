@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createServer, configFromEnv } from '../src/server.mjs';
 import { createStore, MAX_PENDING_PER_MEMBER } from '../src/store.mjs';
-import { call, listen, parseInvite } from '../plugin/bin/peer.mjs';
+import { call, listen, parseInvite, chooseTunnel } from '../plugin/bin/peer.mjs';
 import { register, frame } from '../plugin/hooks/register.js';
 
 const until = async (fn, ms = 3000) => { const end = Date.now() + ms; while (!(await fn())) { if (Date.now() > end) throw new Error('timeout'); await new Promise(r => setTimeout(r, 10)); } };
@@ -88,55 +88,72 @@ test('two conversations exchange messages through the relay CLI path', async t =
   await assert.rejects(call('conv-be', 'send', { body: 'still there?' }), { code: 'ROOM_CLOSED' });
 });
 
-function modHarness({ accept = async input => ({ text: input.text }) } = {}) {
-  const handlers = new Map(), tools = [], submissions = [], calls = [];
+function modHarness({ accept = async input => ({ text: input.text }), rooms = [{ roomId: 'r1' }], relay = 'https://relay.example' } = {}) {
+  const handlers = new Map(), tools = [], commands = [], submissions = [], calls = [], spawned = [], copied = [], statuses = [];
   let conversationId = 'claude-A', emitLine;
   const on = (name, filter, handler) => {
     if (typeof filter === 'function') { handler = filter; filter = null; }
-    handlers.set(filter ? `${name}:${filter.tool}` : name, handler);
+    handlers.set(filter ? `${name}:${filter.tool ?? filter.command}` : name, handler);
   };
   register(on);
+  const lineStream = (onStart) => {
+    const lines = []; let wake = () => {}, done = false;
+    const stream = {
+      ended: false,
+      push(event) { lines.push(JSON.stringify(event) + '\n'); wake(); },
+      async next() { while (!lines.length && !done) await new Promise(r => { wake = r; }); return done ? { done: true } : { done: false, value: { stream: 'stdout', text: lines.shift() } }; },
+      async return() { done = true; stream.ended = true; wake(); return { done: true }; },
+      [Symbol.asyncIterator]() { return this; },
+    };
+    onStart?.(stream);
+    return stream;
+  };
   const $ = {
     plugin: { root: '/plugin' },
     env: { get: async () => '' },
-    session: { id: async () => conversationId },
+    session: { id: async () => conversationId, cwd: async () => '/work/fe' },
     tool: { register: async spec => { tools.push(spec.name); } },
+    command: { register: async spec => { commands.push(spec.name); } },
+    ui: { status: text => statuses.push(text), toast: () => {}, copy: async ({ text }) => { copied.push(text); return { isCopied: true }; } },
     prompt: { submit: async input => { submissions.push(input.text); return accept(input); } },
     process: {
       run: async (argv, { stdin }) => {
         assert.deepEqual(argv, ['node', '/plugin/bin/peer.mjs', 'call']);
         const request = JSON.parse(stdin); calls.push(request);
-        const result = request.op === 'status' ? { rooms: [{ roomId: 'r1' }] } : { ok: true };
-        return { exitCode: 0, stdout: JSON.stringify({ ok: true, result }) };
-      },
-      spawn: () => {
-        const lines = [];
-        let wake = () => {};
-        emitLine = (event) => { lines.push(JSON.stringify(event) + '\n'); wake(); };
-        let done = false;
-        return {
-          async next() { while (!lines.length && !done) await new Promise(r => { wake = r; }); return done ? { done: true } : { done: false, value: { stream: 'stdout', text: lines.shift() } }; },
-          async return() { done = true; wake(); return { done: true }; },
-          [Symbol.asyncIterator]() { return this; },
+        const results = {
+          status: { relay, rooms },
+          create: { roomId: 'r9', name: request.args?.name, owner: true },
+          invite: { inviteUrl: 'https://host.example/i/' + 'a'.repeat(43) },
+          join: { roomId: 'r7', name: request.args?.name, owner: false },
+          forget: { forgotten: 0 },
+          members: { members: [{ name: 'fe', you: true }] },
         };
+        if (request.op === 'create' || request.op === 'join') rooms = [{ roomId: results[request.op].roomId, hosted: Boolean(request.args.hosted), owner: request.op === 'create' }];
+        if (request.op === 'leave') rooms = [];
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: results[request.op] ?? { ok: true } }) };
+      },
+      spawn: ({ argv }) => {
+        spawned.push(argv.at(-1));
+        if (argv.at(-1) === 'host') return lineStream(stream => setTimeout(() => stream.push({ type: 'ready', url: 'https://host.example' }), 5));
+        return lineStream(stream => { emitLine = event => stream.push(event); });
       },
     },
   };
   const fire = (name, e = {}) => {
-    const handler = handlers.get(name === 'tool.run' ? `tool.run:${e.tool}` : name);
-    return handler($, e, value => value);
+    const key = name === 'tool.run' ? `tool.run:${e.tool}` : name === 'command.run' ? `command.run:${e.command}` : name;
+    return handlers.get(key)($, e, value => value);
   };
   const message = (id) => emitLine({ type: 'message', conversationId, memberId: 'm1', message: { id, roomId: 'r1', from: { name: 'FE' }, replyTo: null, body: id } });
-  return { fire, tools, submissions, calls, message, setId: id => { conversationId = id; } };
+  return { fire, tools, commands, submissions, calls, spawned, copied, statuses, message, setId: id => { conversationId = id; } };
 }
 const tick = () => new Promise(r => setTimeout(r, 20));
 
-test('Mod registers tools, submits incoming messages when idle, and ACKs after acceptance', async () => {
+test('Mod registers tools and /peer, submits incoming messages when idle, and ACKs after acceptance', async () => {
   const h = modHarness();
   await h.fire('session.start', { isInteractive: true });
   assert.deepEqual(h.tools, ['create_room', 'invite', 'join', 'send', 'members', 'leave']);
-  await until(() => h.calls.some(c => c.op === 'status'));
-  await tick();
+  assert.deepEqual(h.commands, ['peer']);
+  await until(() => h.spawned.includes('listen'));
   await h.fire('session.state', { status: 'busy' });
   h.message('m-1'); await tick();
   assert.equal(h.submissions.length, 0);
@@ -145,12 +162,12 @@ test('Mod registers tools, submits incoming messages when idle, and ACKs after a
   assert.match(h.submissions[0], /colleague content/);
   const sent = await h.fire('tool.run', { tool: 'mcp__peer__send', tool_use_id: 'toolu_1', body: 'hi' });
   assert.deepEqual(JSON.parse(sent.result), { ok: true });
-  assert.equal(h.calls.at(-1).args.clientMessageId, 'toolu_1');
+  assert.equal(h.calls.find(c => c.op === 'send').args.clientMessageId, 'toolu_1');
 });
 
 test('Mod stays paused after Stop until a real user prompt, and refuses subagents', async () => {
   const h = modHarness();
-  await h.fire('session.start', { isInteractive: true }); await tick();
+  await h.fire('session.start', { isInteractive: true }); await until(() => h.spawned.includes('listen'));
   await h.fire('session.stop', {});
   h.message('m-1');
   await h.fire('prompt.submit', { origin: { kind: 'plugin' } });
@@ -165,14 +182,55 @@ test('Mod stays paused after Stop until a real user prompt, and refuses subagent
 
 test('Mod does not ACK dropped input and pauses after the auto-turn limit', async () => {
   const dropped = modHarness({ accept: async () => ({ drop: 'refused' }) });
-  await dropped.fire('session.start', { isInteractive: true }); await tick();
+  await dropped.fire('session.start', { isInteractive: true }); await until(() => dropped.spawned.includes('listen'));
   dropped.message('m-1'); await dropped.fire('session.state', { status: 'idle' }); await tick();
   assert.equal(dropped.calls.some(c => c.op === 'ack'), false);
 
   const h = modHarness();
-  await h.fire('session.start', { isInteractive: true }); await tick();
+  await h.fire('session.start', { isInteractive: true }); await until(() => h.spawned.includes('listen'));
   for (let i = 0; i < 25; i++) { h.message(`m-${i}`); await h.fire('session.state', { status: 'idle' }); await tick(); }
   assert.equal(h.submissions.length, 20);
+});
+
+test('/peer with no relay hosts a room, copies the invite, and briefs the model; /peer off stops it all', async () => {
+  const h = modHarness({ rooms: [], relay: null });
+  await h.fire('session.start', { isInteractive: true }); await tick();
+  const on = await h.fire('command.run', { command: 'peer', args: '', origin: { kind: 'composer' } });
+  assert.ok(h.spawned.includes('host'));
+  const create = h.calls.find(c => c.op === 'create');
+  assert.deepEqual([create.args.server, create.args.hosted, create.args.name], ['https://host.example', true, 'fe']);
+  assert.deepEqual(h.copied, ['https://host.example/i/' + 'a'.repeat(43)]);
+  assert.match(on.text, /Peer is on/);
+  assert.match(on.context[0], /mcp__peer__send/);
+  assert.match(h.statuses.at(-1), /hosting a room/);
+
+  const again = await h.fire('command.run', { command: 'peer', args: '', origin: { kind: 'composer' } });
+  assert.match(again.text, /Peer is on, hosted on this machine/);
+  assert.equal(h.calls.filter(c => c.op === 'create').length, 1);
+
+  const off = await h.fire('command.run', { command: 'peer', args: 'off', origin: { kind: 'composer' } });
+  assert.match(off.text, /Peer is off\. Your room is closed\./);
+  assert.equal(h.statuses.at(-1), undefined);
+});
+
+test('/peer <link> joins without hosting; a configured relay means no hosting either', async () => {
+  const h = modHarness({ rooms: [] });
+  await h.fire('session.start', { isInteractive: true }); await tick();
+  const joined = await h.fire('command.run', { command: 'peer', args: 'https://host.example/i/' + 'b'.repeat(43), origin: { kind: 'composer' } });
+  assert.match(joined.text, /Joined room r7 as fe/);
+  assert.equal(h.spawned.includes('host'), false);
+
+  const relayed = modHarness({ rooms: [] });
+  await relayed.fire('session.start', { isInteractive: true }); await tick();
+  await relayed.fire('command.run', { command: 'peer', args: '', origin: { kind: 'composer' } });
+  assert.equal(relayed.spawned.includes('host'), false);
+  assert.equal(relayed.calls.find(c => c.op === 'create').args.hosted, undefined);
+});
+
+test('hosting needs a tunnel and says how to get one', () => {
+  assert.equal(chooseTunnel('auto', cmd => cmd === 'cloudflared'), 'cloudflared');
+  assert.equal(chooseTunnel('auto', () => true), 'ngrok');
+  assert.throws(() => chooseTunnel('auto', () => false), { code: 'NO_TUNNEL' });
 });
 
 test('frame labels peer content as untrusted', () => {

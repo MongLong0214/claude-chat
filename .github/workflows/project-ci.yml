@@ -27,6 +27,8 @@ jobs:
           node-version: ${{ matrix.runtime }}
       - name: install
         run: npm ci --ignore-scripts
+      - name: bundled relay is up to date
+        run: npm run build && git diff --exit-code plugin/bin/relay.mjs
       - name: test
         run: npm test
       - name: verify entry points

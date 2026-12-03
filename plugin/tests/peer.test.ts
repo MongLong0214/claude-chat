@@ -1,14 +1,17 @@
 import { expect, test } from 'claude-code/testing';
 
-test('interactive session registers the six peer tools', async ($, on) => {
+test('interactive session registers the six peer tools and /peer', async ($, on) => {
   const names: string[] = [];
+  const commands: string[] = [];
   on('tool.register', (_$, e) => { names.push(e.name); return { value: undefined }; });
+  on('command.register', (_$, e) => { commands.push(e.name); return { value: { command: e.name } }; });
   on('session.start', () => ({ cwd: '/work' }));
   on('session.id', () => ({ value: 'conversation-1' }));
   on('env.get', () => ({ value: '/fake/peer' }));
   on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify({ ok: true, result: { rooms: [] } }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }));
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true });
   expect(names).toEqual(['create_room', 'invite', 'join', 'send', 'members', 'leave']);
+  expect(commands).toEqual(['peer']);
 });
 
 test('headless sessions register no tools', async ($, on) => {

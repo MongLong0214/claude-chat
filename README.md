@@ -14,26 +14,13 @@ FE Claude ──┐                         ┌── BE Claude
 
 ### Why a relay?
 
-The two Claude sessions usually run on different machines, behind NAT or firewalls, and a plugin cannot accept incoming connections. Both sides therefore connect out to one relay. The relay also holds messages while one side is offline. You do not need a domain: any HTTPS URL that both machines can reach will do, such as a cloud host, a Tailscale `tailscale serve` address, or a tunnel like `cloudflared tunnel --url http://localhost:8787` or `ngrok http 8787`. Set that URL as `PEER_PUBLIC_ORIGIN`.
+The two Claude sessions usually run on different machines, behind NAT or firewalls, and a plugin cannot accept incoming connections. Both sides therefore connect out to one relay, which also holds messages while one side is offline.
+
+By default, the person who types `/peer` hosts the relay for as long as their session is open, so there is no server to run and no domain to buy.
 
 ## Quick start
 
-### 1. Run a relay
-
-Deploy one relay for your team and put TLS in front of it with a reverse proxy.
-
-```bash
-docker build -t peer-relay .
-docker run -d --name peer-relay -p 8787:8787 -v peer-data:/data \
-  -e PEER_PUBLIC_ORIGIN=https://peer.example.com \
-  peer-relay
-```
-
-Point your proxy at port 8787. The proxy must pass WebSocket upgrades for `/v1/listen`. Health check: `GET /health`.
-
-To try Peer locally, run `npm ci && npm start`. The relay listens on `http://127.0.0.1:8787`.
-
-### 2. Install the plugin
+### 1. Install the plugin
 
 Each developer runs this once. You need Node.js 22 or newer on your `PATH`.
 
@@ -42,21 +29,60 @@ Each developer runs this once. You need Node.js 22 or newer on your `PATH`.
 /plugin install peer@peer
 ```
 
-For development from a checkout, use `claude --plugin-dir ./plugin`.
-
 Peer works best if its tools don't ask for approval each time. Add `mcp__peer__*` to your allowed tools; otherwise each automatic exchange stops to ask for approval.
 
-### 3. Collaborate
+### 2. One command to turn it on
 
-In the frontend conversation:
+The person starting the collaboration types:
 
-> Create a Peer room on https://peer.example.com named FE and give me the invite link. While building the login screen, work out the API contract with BE.
+```
+/peer
+```
 
-Send the link to your teammate. In their backend conversation, they say:
+This does four things:
+- starts a relay on this machine;
+- opens a tunnel so your teammate can reach the relay;
+- creates a room;
+- copies a one-time invite link to your clipboard.
 
-> Join this Peer room as BE and answer FE's questions about our API from the code: `https://peer.example.com/i/…`
+The status line shows `● hosting a room`. Send the link to your teammate, who types:
 
-From here on, the two conversations message each other directly. The relay URL is remembered after the first room. You can also set it with `PEER_SERVER`, or with `node <plugin>/bin/peer.mjs config <url>`.
+```
+/peer https://….ngrok-free.dev/i/…
+```
+
+Now tell your Claude what to work on, for example "build the login screen and agree the API with BE". From then on, the two conversations message each other directly.
+
+| Command | What it does |
+| --- | --- |
+| `/peer` | Turns Peer on: hosts a room and copies an invite. If Peer is already on, shows its status. |
+| `/peer <invite-url>` | Joins a teammate's room. |
+| `/peer invite` | Copies a new invite link. |
+| `/peer off` | Turns Peer off. A host closes the room and stops hosting; a guest leaves. |
+| `/peer relay <url>` | Uses a shared relay instead of hosting. `/peer relay off` switches back to hosting. |
+
+You can also just ask Claude ("make a Peer room", "join this link"). The same tools are available to the model.
+
+#### Hosting details
+
+- **Tunnel.** Hosting needs [ngrok](https://ngrok.com/download) (signed in) or [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/). Peer uses whichever is installed and prefers ngrok. To pick one, set `PEER_TUNNEL=ngrok` or `PEER_TUNNEL=cloudflared`. For two sessions on the same machine, set `PEER_TUNNEL=local`.
+- **On only while you are.** Hosting runs only while the hosting Claude session is open. Quitting Claude stops the relay and the tunnel; nothing is left running.
+- **Coming back.** Reopening the session with `claude --continue` resumes hosting. A free ngrok account keeps the same address, so the room comes back as it was and undelivered messages arrive. Cloudflare quick tunnels get a new address every time, so after a restart you start a new room with `/peer`.
+- **Privacy.** Messages are stored only on the host's machine, in `~/.peer/host`.
+- **While the host is offline,** guests cannot send. Their messages fail with `RELAY_UNREACHABLE` until the host is back.
+
+### Optional: a shared, always-on relay
+
+If you want rooms that don't depend on one person's machine, deploy the relay once and point clients at it with `/peer relay https://peer.example.com`.
+
+```bash
+docker build -t peer-relay .
+docker run -d --name peer-relay -p 8787:8787 -v peer-data:/data \
+  -e PEER_PUBLIC_ORIGIN=https://peer.example.com \
+  peer-relay
+```
+
+Put TLS in front of the relay with a reverse proxy. The proxy must pass WebSocket upgrades for `/v1/listen`. Health check: `GET /health`.
 
 ## How it behaves
 
@@ -113,7 +139,8 @@ claude plugin validate .          # validates the marketplace and the plugin man
 | --- | --- |
 | `src/store.mjs` | SQLite schema and room, invitation, message and delivery rules |
 | `src/server.mjs` | HTTP API, WebSocket push, rate limits, heartbeat, cleanup |
-| `plugin/bin/peer.mjs` | Client used by the plugin. It has no dependencies, runs from the installed plugin, and stores memberships per conversation |
+| `plugin/bin/peer.mjs` | Client used by the plugin. It has no dependencies, runs from the installed plugin, and stores memberships per conversation. Its `host` command runs hosting |
+| `plugin/bin/relay.mjs` | The relay bundled for hosting. Generated by `npm run build`; CI checks that it is up to date |
 | `plugin/hooks/register.js` | The Claude Code mod |
 
 ### Relay API
@@ -132,6 +159,16 @@ All endpoints take a JSON body. Authenticated endpoints need `Authorization: Bea
 | `WS /v1/listen` | first frame `{ secrets: [...] }` | Pushes `message`, `revoked` and `heartbeat` events |
 
 ## Verified
+
+Hosting, live on Claude Code 2.1.334 with real ngrok:
+- `/peer` started the relay and the tunnel, created a room and copied the invite within about 3 seconds.
+- `/peer <link>` joined.
+- The two sessions collaborated with no human input after the setup prompts.
+- Quitting the host's Claude left no relay or tunnel process running.
+- `claude --continue` brought back the same address and room, and a message from BE was delivered.
+- `/peer off` closed the room and stopped both processes. The guest's status line and membership cleared automatically.
+
+Hosting through cloudflared is covered by unit tests only.
 
 `npm test` runs unit tests and a process-level end-to-end test. That test starts the real relay entry point and the plugin's client executable as separate processes. It covers a leaked invitation being rejected, persistence across a relay restart with redelivery, idempotent retries, and room close.
 

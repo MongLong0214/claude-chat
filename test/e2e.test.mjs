@@ -84,3 +84,30 @@ test('two machines collaborate through a relay that restarts, and a leaked invit
   await Promise.all([beListener.stop(), feListener.stop()]);
   assert.equal(relay.lines.some(line => line.includes('Login response shape') || line.includes(invite.result.inviteUrl.split('/i/')[1])), false);
 });
+
+test('host mode: the bundled relay runs from the plugin and teammates reach it through its URL', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'peer-host-'));
+  const fe = path.join(dir, 'fe'), be = path.join(dir, 'be');
+  const hostProcess = spawn(process.execPath, [CLIENT, 'host'], { env: { ...process.env, PEER_HOME: fe, PEER_TUNNEL: 'local' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  hostProcess.stdout.on('data', chunk => { out += chunk; });
+  t.after(() => { hostProcess.kill('SIGTERM'); rmSync(dir, { recursive: true, force: true }); });
+  await until(() => out.includes('"ready"'));
+  const { url } = JSON.parse(out.split('\n')[0]);
+
+  const room = await call(fe, 'conv-fe', 'create', { name: 'FE', server: url, hosted: true });
+  assert.equal(room.ok, true);
+  assert.equal((await call(fe, 'conv-fe', 'status')).result.relay, null); // Hosting never becomes the shared relay.
+  const { result: { inviteUrl } } = await call(fe, 'conv-fe', 'invite');
+  assert.ok(inviteUrl.startsWith(url + '/i/'));
+  await call(be, 'conv-be', 'join', { inviteUrl, name: 'BE' });
+  const beListener = listener(be, 'conv-be');
+  await call(fe, 'conv-fe', 'send', { body: 'hosted hello' });
+  await until(() => beListener.events.some(e => e.message?.body === 'hosted hello'));
+  await beListener.stop();
+
+  const exited = new Promise(resolve => hostProcess.once('exit', resolve));
+  hostProcess.kill('SIGTERM');
+  await exited;
+  assert.equal((await call(be, 'conv-be', 'send', { body: 'anyone?' })).error.code, 'RELAY_UNREACHABLE');
+});

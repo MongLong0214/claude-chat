@@ -1,6 +1,6 @@
 {
   "name": "peer",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Peer relay server and Claude Code plugin: existing Claude Code conversations talking to each other",
@@ -9,10 +9,14 @@
   },
   "scripts": {
     "start": "node src/server.mjs",
+    "build": "node scripts/build-relay.mjs",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "ws": "8.23.1"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "esbuild": "^0.25.12"
+  }
 }

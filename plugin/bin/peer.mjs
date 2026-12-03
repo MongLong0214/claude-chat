@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Peer client used by the plugin. Zero dependencies (Node.js >= 22 global fetch/WebSocket)
 // so it runs straight from the installed plugin directory.
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -77,18 +78,38 @@ function pick(memberships, roomId) {
 export async function call(conversationId, op, args = {}) {
   if (typeof conversationId !== 'string' || !conversationId) throw new PeerError('NO_CONVERSATION', 'A conversation ID is required.');
   const memberships = await loadMemberships(conversationId);
-  const remember = async (server, joined) => {
-    memberships.push({ server, roomId: joined.roomId, memberId: joined.memberId, secret: joined.secret, name: joined.name, owner: joined.owner });
+  const remember = async (server, joined, hosted = false) => {
+    memberships.push({ server, roomId: joined.roomId, memberId: joined.memberId, secret: joined.secret, name: joined.name, owner: joined.owner, hosted });
     await saveMemberships(conversationId, memberships);
     return { roomId: joined.roomId, name: joined.name, owner: joined.owner };
   };
-  if (op === 'status') return { rooms: memberships.map(({ roomId, name, owner, server }) => ({ roomId, name, owner, server })) };
+  if (op === 'status') {
+    const relay = process.env.PEER_SERVER || (await readConfig()).server || null;
+    return { relay, rooms: memberships.map(({ roomId, name, owner, server, hosted }) => ({ roomId, name, owner, server, hosted: Boolean(hosted) })) };
+  }
   if (op === 'create') {
     const config = await readConfig();
     const server = normalizeServer(args.server || process.env.PEER_SERVER || config.server || '');
     const room = await api(server, '/v1/rooms', { name: args.name || 'owner', maxMembers: args.maxMembers ?? 2 });
-    if (args.server && config.server !== server) await writeConfig({ ...config, server });
-    return { ...(await remember(server, room)), maxMembers: room.maxMembers };
+    if (args.server && !args.hosted && config.server !== server) await writeConfig({ ...config, server });
+    return { ...(await remember(server, room, Boolean(args.hosted))), maxMembers: room.maxMembers };
+  }
+  if (op === 'relay') {
+    const config = await readConfig();
+    if (args.server) config.server = normalizeServer(args.server); else delete config.server;
+    await writeConfig(config);
+    return { relay: config.server ?? null };
+  }
+  if (op === 'drop') {
+    const kept = memberships.filter(m => m.roomId !== args.roomId);
+    await saveMemberships(conversationId, kept);
+    return { dropped: memberships.length - kept.length };
+  }
+  if (op === 'forget') {
+    // Drops hosted rooms whose relay is gone for good (a tunnel URL that changed).
+    const kept = memberships.filter(m => !(m.hosted && m.server !== args.keepServer));
+    await saveMemberships(conversationId, kept);
+    return { forgotten: memberships.length - kept.length };
   }
   if (op === 'join') {
     const { server, token } = parseInvite(args.inviteUrl);
@@ -145,6 +166,86 @@ export async function listen(conversationId, writeLine, { signal } = {}) {
   }));
 }
 
+const TUNNEL_TIMEOUT_MS = 30_000;
+
+function hasCommand(command) {
+  try { return spawnSync(command, ['version'], { stdio: 'ignore', timeout: 5000 }).status === 0; } catch { return false; }
+}
+
+/** Starts a public HTTPS tunnel to a local port; resolves with its URL and process. */
+function startTunnel(kind, port) {
+  if (kind === 'local') return Promise.resolve({ url: `http://127.0.0.1:${port}`, child: null });
+  const argv = kind === 'ngrok'
+    ? ['ngrok', ['http', String(port), '--log', 'stdout', '--log-format', 'json']]
+    : ['cloudflared', ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${port}`]];
+  return new Promise((resolve, reject) => {
+    const child = spawn(argv[0], argv[1], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let output = '', settled = false;
+    const finish = (error, url) => {
+      if (settled) return; settled = true; clearTimeout(timer);
+      if (error) { child.kill(); reject(error); } else resolve({ url, child });
+    };
+    const timer = setTimeout(() => finish(new PeerError('TUNNEL_FAILED', `${kind} did not report a public URL in time.`)), TUNNEL_TIMEOUT_MS);
+    const read = (chunk) => {
+      output = (output + chunk).slice(-8192);
+      if (kind === 'ngrok') {
+        for (const line of String(chunk).split('\n')) {
+          let entry; try { entry = JSON.parse(line); } catch { continue; }
+          if (typeof entry.url === 'string' && entry.url.startsWith('https://')) return finish(null, entry.url);
+          if (entry.lvl === 'eror' || entry.err && entry.err !== '<nil>') return finish(new PeerError('TUNNEL_FAILED', `ngrok: ${entry.err || entry.msg}`));
+        }
+      } else {
+        const match = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/.exec(output);
+        if (match) finish(null, match[0]);
+      }
+    };
+    child.stdout.on('data', read); child.stderr.on('data', read);
+    child.on('error', () => finish(new PeerError('TUNNEL_FAILED', `Could not start ${kind}.`)));
+    child.on('exit', code => finish(new PeerError('TUNNEL_FAILED', `${kind} exited (${code}): ${output.trim().split('\n').at(-1) ?? ''}`)));
+  });
+}
+
+export function chooseTunnel(preferred = 'auto', available = hasCommand) {
+  if (preferred !== 'auto') return preferred;
+  if (available('ngrok')) return 'ngrok';
+  if (available('cloudflared')) return 'cloudflared';
+  throw new PeerError('NO_TUNNEL', 'Hosting needs a tunnel so your teammate can reach you. Install cloudflared (brew install cloudflared) or ngrok, or set a shared relay with /peer relay <https-url>.');
+}
+
+/**
+ * Host mode: runs the bundled relay on this machine behind a public tunnel until aborted.
+ * Writes {type:'ready', url} once teammates can reach it, and {type:'stopped'} when it ends.
+ */
+export async function host(writeLine, { signal, tunnel } = {}) {
+  const kind = chooseTunnel(tunnel || process.env.PEER_TUNNEL || (await readConfig()).tunnel || 'auto');
+  const { createServer } = await import(new URL('./relay.mjs', import.meta.url));
+  const relay = createServer({ dbPath: path.join(peerHome(), 'host', 'peer.sqlite'), host: '127.0.0.1', port: 0 });
+  const { port } = await relay.start();
+  let child = null;
+  try {
+    const tunnelled = await startTunnel(kind, port);
+    child = tunnelled.child;
+    relay.setOrigin(tunnelled.url);
+    await waitReachable(tunnelled.url);
+    writeLine({ type: 'ready', url: tunnelled.url, tunnel: kind });
+    await new Promise(resolve => {
+      signal?.addEventListener('abort', resolve, { once: true });
+      child?.once('exit', () => { writeLine({ type: 'stopped', reason: 'tunnel exited' }); resolve(); });
+    });
+  } finally {
+    child?.kill();
+    await relay.close();
+  }
+}
+
+async function waitReachable(url) {
+  const deadline = Date.now() + TUNNEL_TIMEOUT_MS;
+  while (!(await fetch(url + '/health', { signal: AbortSignal.timeout(5000) }).then(r => r.ok, () => false))) {
+    if (Date.now() > deadline) throw new PeerError('TUNNEL_FAILED', 'The tunnel started but the relay is not reachable through it.');
+    await new Promise(r => setTimeout(r, 1000));
+  }
+}
+
 async function stdinJson() {
   let data = '';
   for await (const chunk of process.stdin) data += chunk;
@@ -153,7 +254,8 @@ async function stdinJson() {
 
 const HELP = `peer — Peer plugin client
 
-  peer.mjs config [relay-url]   show or set the default relay for new rooms
+  peer.mjs config [relay-url]   show or set the shared relay for new rooms (none: host mode)
+  peer.mjs host                 run the bundled relay here behind a tunnel (used by /peer)
   peer.mjs call                 stdin {conversationId, op, args} -> stdout JSON   (used by the plugin)
   peer.mjs listen               stdin {conversationId} -> JSON lines              (used by the plugin)
 `;
@@ -175,6 +277,19 @@ export async function main([command, ...rest] = process.argv.slice(2)) {
     process.stdout.once('error', () => controller.abort());
     await listen(conversationId, event => process.stdout.write(JSON.stringify(event) + '\n'), { signal: controller.signal });
     return;
+  }
+  if (command === 'host') {
+    const controller = new AbortController();
+    for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(signal, () => controller.abort());
+    process.stdout.once('error', () => controller.abort());
+    const parent = process.ppid;
+    setInterval(() => { if (process.ppid !== parent) controller.abort(); }, 2000).unref(); // Never outlive Claude.
+    try { await host(event => process.stdout.write(JSON.stringify(event) + '\n'), { signal: controller.signal }); }
+    catch (error) {
+      process.stdout.write(JSON.stringify({ type: 'error', error: { code: error.code ?? 'HOST_FAILED', message: error.message } }) + '\n');
+      process.exitCode = 1;
+    }
+    process.exit();
   }
   if (command === 'config') {
     if (rest[0]) await writeConfig({ ...(await readConfig()), server: normalizeServer(rest[0]) });

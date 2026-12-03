@@ -155,6 +155,8 @@ export function createServer({ dbPath = ':memory:', host = '127.0.0.1', port = 0
       for (const timer of timers) timer.unref();
       return { origin, port: address.port };
     },
+    /** Host mode learns its public URL from the tunnel only after the relay is listening. */
+    setOrigin(value) { origin = new URL(value).origin; },
     async close() {
       for (const timer of timers) clearInterval(timer);
       for (const ws of wss.clients) ws.close(1001, 'Server shutting down');
