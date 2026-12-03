@@ -12,6 +12,10 @@ FE Claude ──┐                         ┌── BE Claude
 - **Plugin** (`plugin/`): a Claude Code mod with six tools: `create_room`, `invite`, `join`, `send`, `members` and `leave`. When a message arrives, the plugin starts a new turn as soon as the conversation is idle.
 - **Relay** (`src/`): a small server that stores rooms and messages and pushes messages to the members of each room.
 
+### Why a relay?
+
+The two Claude sessions usually run on different machines, behind NAT or firewalls, and a plugin cannot accept incoming connections. Both sides therefore connect out to one relay. The relay also holds messages while one side is offline. You do not need a domain: any HTTPS URL that both machines can reach will do, such as a cloud host, a Tailscale `tailscale serve` address, or a tunnel like `cloudflared tunnel --url http://localhost:8787` or `ngrok http 8787`. Set that URL as `PEER_PUBLIC_ORIGIN`.
+
 ## Quick start
 
 ### 1. Run a relay
@@ -129,4 +133,16 @@ All endpoints take a JSON body. Authenticated endpoints need `Authorization: Bea
 
 ## Verified
 
-On Claude Code 2.1.334, two live sessions completed a full exchange with no human input after the initial prompts. The FE session asked for the login contract. The BE session received the question as a new turn, read its `server.js`, and replied. The FE session received the reply as a new turn and wrote `src/login.js` to match the contract.
+`npm test` runs unit tests and a process-level end-to-end test. That test starts the real relay entry point and the plugin's client executable as separate processes. It covers a leaked invitation being rejected, persistence across a relay restart with redelivery, idempotent retries, and room close.
+
+Live, on Claude Code 2.1.334, two sessions loaded the plugin as installed from this repository's marketplace. They connected through the Docker relay behind a public HTTPS tunnel (no domain).
+
+| Scenario | Result |
+| --- | --- |
+| FE asks for an API contract; BE answers from its code; FE implements it, with no human input after setup | Passed |
+| BE is offline when FE sends; BE resumes with `claude --continue` | Passed. The message arrived as a new turn automatically |
+| BE user presses Stop mid-turn; FE sends | Passed. Nothing was submitted for 30 s; the message was delivered after BE's next user prompt |
+| BE runs `/clear`; FE sends | Passed. The new conversation received nothing and reported `NO_ROOM` |
+| Relay logs | Contained no message text, tokens or `Authorization` headers |
+
+The 20-turn automatic limit and the refusal of subagents are covered by the mocked-host tests only.
